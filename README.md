@@ -17,8 +17,8 @@ Termux, inside proot Ubuntu:
 
     proot-distro login ubuntu
     apt update && apt install -y python3 unzip
-    unzip luraph-15.2-fixed-2.zip
-    python3 luraph-15.2-fixed-2/deobf.py -o out script.lua
+    unzip luraph-15.2-fixed-3.zip
+    python3 luraph-15.2-fixed-3/deobf.py -o out script.lua
 
 The script really runs inside the bundled Luau program, which has no file or network functions. Only
 use it on scripts you are willing to run.
@@ -59,8 +59,10 @@ branch shape, `[outside the VM]` a function that Luraph had left as ordinary Lua
   that cannot be read is left out; what only runs there is then missing and shows up as gaps.
 - In a few files the script is compiled into the same function as Luraph's own start-up checks. Of these
   mostly the start-up part comes out: the output ends at a gap before the script itself begins.
-- A setting that fuses many instructions into one is only partly read: a fused instruction that uses
-  values left over from an earlier one stays a gap.
+- A setting that fuses many instructions into one keeps working values (a call base, a count, the
+  list of extra arguments) in the interpreter between them. These are followed through each handler
+  and from one handler to the next. A value set inside a branch, or made from anything but numbers and
+  operands, still stays a gap, and so does a fused function made inside the interpreter itself.
 - A file that only contains the unpacked interpreter holds no program to recover.
 
 ## Tests

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import deobf
 import flow
+import fused
 import ir
 import native
 import runtime
@@ -199,6 +200,35 @@ class OutsideTheVM(unittest.TestCase):
 
     def test_until_still_sees_the_locals_of_its_block(self):
         self.assertNotIn("a", native.free_uses("repeat local a=f();until a;"))
+
+
+class FusedHandlers(unittest.TestCase):
+    STATE = ("M", "s", "T", "r")
+
+    def test_working_value_from_an_earlier_piece_is_followed(self):
+        # The call base and argument count are set in one piece and read in the next one.
+        handler = "M,s=@a:1,@b:1;REG[@c]=REG[@d];r=u(REG[M](c(REG,M+1,M+s)));U(r,1,T,M,REG);"
+        rewrite = fused.Rewrite(handler, self.STATE)
+        self.assertEqual(rewrite.inputs, {"T"})
+        self.assertEqual(rewrite.final, {"M": "@a:1", "s": "@b:1", "r": None})
+        call = lift("r=u(REG[@a:1](c(REG,@a:1+1,@a:1+@b:1)));U(r,1,@__var_T,@a:1,REG);")
+        self.assertEqual(call.kind, "call")
+        self.assertIn("r=u(REG[@a:1](c(REG,@a:1+1,@a:1+@b:1)));U(r,1,@__var_T,@a:1,REG);", rewrite.text)
+
+    def test_numbers_written_into_the_code_become_operands(self):
+        rewrite = fused.Rewrite("M=4;REG[@__num5]=REG[@__num5]%5;REG[@a]=94826396;", self.STATE)
+        self.assertEqual(rewrite.text, "REG[@__num5]=REG[@__num5]%@__num5;REG[@a]=@__num94826396;")
+        self.assertEqual(rewrite.final, {"M": "4"})
+
+    def test_a_local_hides_the_working_value(self):
+        rewrite = fused.Rewrite("local s,T=c,y;REG[@a]=T;", self.STATE)
+        self.assertEqual(rewrite.text, "local s,T=c,y;REG[@a]=T;")
+        self.assertEqual(rewrite.inputs, set())
+
+    def test_value_set_inside_a_block_is_unknown_after_it(self):
+        rewrite = fused.Rewrite("M=1;if REG[@a] then M=f();end;REG[@b]=REG[M];", self.STATE)
+        self.assertIn("REG[@b]=REG[M];", rewrite.text)
+        self.assertIsNone(rewrite.final["M"])
 
 
 class Samples(unittest.TestCase):

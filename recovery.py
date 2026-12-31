@@ -228,7 +228,7 @@ def control(vm, part):
     if SWITCH.fullmatch(part):
         return re.sub(r"\bPC\b", vm.pc, concrete(vm, part)).replace("break;", "do break end;")
     test = re.fullmatch(
-        r"(?:if (?P<a>.+?)\s*then PC=(?P<b>" + FIELD + r");end;"
+        r"(?:if (?P<a>.+?)\s*then PC=(?P<b>" + FIELD + r")(?P<k>-\d+)?;end;"
         r"|PC=if (?P<c>.+?)\s*then (?P<d>" + FIELD + r")\s*else (?P<e>" + FIELD + r");)", part
     )
     if test:
@@ -242,7 +242,8 @@ def control(vm, part):
         extra = equality(vm, condition) or (
             "," + vm.reg + "," + operand(vm, plain[2]) + ",__truth152," + ("false" if plain[1] else "true") if plain else "")
         code = "if " + ("not " if invert else "") + "__branch152(" + abstract(vm, condition) + extra + ") then "
-        code += vm.pc + "=" + operand(vm, test["b"] or test["d"]) + ";"
+        # A fused handler jumps to the target less what it adds to PC at its end.
+        code += vm.pc + "=" + operand(vm, test["b"] or test["d"]) + (test["k"] or "") + ";"
         if test["e"]:
             code += "else " + vm.pc + "=" + operand(vm, test["e"]) + ";"
         return code + "end;"
@@ -323,6 +324,8 @@ def instruction(vm, loop, opcode):
         private = column[len("__local_"):] if column.startswith("__local_") else None
         if private in vm.private_registers():
             reads.append("__keyname152(" + str(vm.private_registers()[private]) + ")")
+        elif column.startswith("__var_"):
+            reads.append(operand(vm, name))
         else:
             reads.append(private or column + "[" + index + "]")
     helpers = []
@@ -341,16 +344,36 @@ def instruction(vm, loop, opcode):
         + "".join("," + value for value in reads[i:i + 100]) + ");"
         for i in range(0, max(len(names), 1), 100)
     )
+    # Keep the dispatcher's working values up to date, whichever form of the handler is used.
+    rewrite = getattr(vm, "analyses", {}).get((loop, opcode)) if follows_state(vm) else None
+    state = rewrite.walker(lambda f: operand(vm, f)) if rewrite else ""
     return (
-        calls + body
+        state + calls + body
         + (vm.pc + "=" + vm.pc + "+" + str(extra) + ";" if extra else "")
     )
+
+
+def follows_state(vm):
+    """Whether some handler takes over a working value from the one before it (fused.py)."""
+    if not getattr(vm, "state_vars", ()):
+        return False
+    if not hasattr(vm, "state_followed"):
+        for loop in range(1, len(vm.loops) + 1):
+            for opcode in range(min(dispatch_limit(vm.loops[loop - 1]) + 2, 256)):
+                try:
+                    vm.handler(loop, opcode)
+                except ValueError:
+                    pass
+        vm.state_followed = any(rewrite.inputs for rewrite in vm.rewrites.values())
+    return vm.state_followed
 
 
 def operand(vm, name):
     column, _, offset = name[1:].partition(":")
     if column.startswith("__num"):
         return column[len("__num"):]
+    if column.startswith("__var_"):
+        return "__v152_" + column[len("__var_"):]
     if column.startswith("__local_"):
         return column[len("__local_"):]
     return column + "[" + vm.pc + ("+" + offset if offset else "") + "]"

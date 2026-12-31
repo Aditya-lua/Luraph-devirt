@@ -470,7 +470,7 @@ class Step:
         if re.fullmatch(r"PC=" + ATOM + r";", h) or SWITCH.fullmatch(h):
             return Op("jump")
         test = re.fullmatch(
-            r"(?:if (?P<a>.+?)\s*then PC=(?P<b>" + FIELD + r");end;"
+            r"(?:if (?P<a>.+?)\s*then PC=(?P<b>" + FIELD + r")(?:-\d+)?;end;"
             r"|PC=if (?P<c>.+?)\s*then (?P<d>" + FIELD + r")\s*else (?P<e>" + FIELD + r");)", h
         )
         if test:
@@ -685,7 +685,14 @@ class Step:
                 start = split
             offset = int(m[1])
         parts.append(h[start:])
-        return [piece for part in parts for piece in refine(part)]
+        # A working value set in one piece and read in a later one keeps the two together.
+        merged = []
+        for part in parts:
+            if merged and carried(merged[-1], part):
+                merged[-1] += part
+            else:
+                merged.append(part)
+        return [piece for part in merged for piece in refine(part)]
 
     def decode(self, arity):
         h = self.handler

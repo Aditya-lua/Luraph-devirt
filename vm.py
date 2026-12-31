@@ -1,9 +1,11 @@
 # ts a file that came from discord.gg/tbjBPTRnp
 """Locate an application interpreter and specialize its dispatch trees by opcode."""
 import operator
+import os
 import re
 
 import native
+from fused import Rewrite, state_variables
 from dataclasses import dataclass
 
 APP = re.compile(r"=\w+\(function\(\.\.\.\)(?:local [\w,]+;)?(?:if \w+==\d+ then )?while true do (?:local )?\w+=\w+\[(\w+)\];")
@@ -260,6 +262,24 @@ class Interpreter:
         return "\n".join(out) + "\n"
 
 
+def unreadable(vm, handler):
+    """Pieces of a handler that neither the walker nor the lifter understands (operands left open)."""
+    from ir import Step, FIELD, Reads, decrypts
+    from recovery import control, updates, is_closure
+    if not handler or decrypts(handler):
+        return 0
+    count = 0
+    for part in Step.parts(handler):
+        reads = Reads({f: "n:4" for f in re.findall(FIELD, part)})
+        try:
+            walker = is_closure(part) or control(vm, part) is not None or updates(vm, part) is not None
+            known = Step(0, 1, 1, 0, {}, part, reads=reads).decode_part(part, 2).kind != "unknown"
+        except Exception:
+            walker = known = False
+        count += not (walker and known)
+    return count
+
+
 class Dispatcher:
     """One dispatcher function: its registers, columns, private variables and loops."""
 
@@ -316,6 +336,9 @@ class Dispatcher:
         self.local_reads = re.compile(r"\b" + self.reg + r"\[\w+\[" + pc + r"(?:\+\d+)?\]\]=(\w+);")
         self.private_reads = {m[1] for m in self.local_reads.finditer(body) if m[1] in private}
         self.cache = {}
+        self.rewrites, self.analyses = {}, {}
+        # Working values that fused handlers pass on to each other (fused.py).
+        self.state_vars = state_variables(self.body) if self.wrapped and os.environ.get("LURAPH152_FUSED", "1") != "0" else ()
         self.key_slots = None
         self.private_names = self.private_loads()
 
@@ -367,6 +390,15 @@ class Dispatcher:
             body = re.sub(r"\bPC=if ([^;]+?)\s*then (@\w+(?::\d+)?)\s*else PC;", r"if \1 then PC=\2;end;", body)
             body = re.sub(r"\bPC=if ([^;]+?)\s*then PC else (@\w+(?::\d+)?);", r"if not(\1)then PC=\2;end;", body)
             body = re.sub(r"\bREG\[(\d+)\]", r"REG[@__num\1]", body)
+            # A fused handler names some registers by number: the same private variables apply.
+            body = re.sub(
+                r"(\bREG\[@__num\d+\]=)(\w+);",
+                lambda m: m[1] + ("@__local_" + m[2] if m[2] in private else m[2]) + ";", body,
+            )
+            body = re.sub(
+                r"(?:(?<=;)|^)(\w+)(=REG\[@__num\d+\];)",
+                lambda m: ("@__local_" + m[1] if m[1] in private else m[1]) + m[2], body,
+            )
             # "PC=@a-3;PC+=3;" goes to @a.
             trailing = re.search(r"(\bPC=[^;]*;PC\+=\d+;)((?:[A-Za-z_]\w*,)*[A-Za-z_]\w*=[\d,]+;)$", body)
             if trailing and "PC" not in trailing[2]:
@@ -374,6 +406,16 @@ class Dispatcher:
             moved = re.search(r"\bPC=([^;]*);PC\+=(\d+);$", body)
             if moved and moved[1].count("@") - moved[1].count("[@") == moved[1].count("-" + moved[2]):
                 body = body[:moved.start()] + "PC=" + re.sub("-" + moved[2] + r"\b", "", moved[1]) + ";"
+            if self.state_vars:
+                rewrite = Rewrite(body, self.state_vars)
+                if rewrite.final or rewrite.inputs:
+                    self.analyses[key] = rewrite
+                # Only a handler that cannot be read as it is gets the followed version.
+                if rewrite.text != body:
+                    before = unreadable(self, body)
+                    if before and unreadable(self, rewrite.text) < before:
+                        body = rewrite.text
+                        self.rewrites[key] = rewrite
             self.cache[key] = body
         return self.cache[key]
 
@@ -396,15 +438,44 @@ class Dispatcher:
             name = m[1] + (":" + m[2] if m[2] else "")
             return f'__read152({self.reg},"{name}",{m[0]})'
 
-        buf = [f"local __fn152={self.function};", self.code[self.entry:self.head],
+        buf = [f"local __fn152={self.function};" + self.state_tables(), self.code[self.entry:self.head],
                f"__frame152({self.reg},__fn152,...);__link152({self.reg},__proto152);"]
         last = 0
         for i, m in enumerate(self.fetch.finditer(self.body), 1 + self.offset):
             buf += [self.replace_reads(read, last, m.start()), m[0],
-                    f"__step152({i},{self.pc},{m[1]},{self.reg});"]
+                    f"__step152({i},{self.pc},{m[1]},{self.reg});" + self.state_reads(i - self.offset, m[1])]
             last = m.end()
         buf.append(self.replace_reads(read, last, len(self.body)))
         return self.track_captures("".join(buf))
+
+    def state_reads(self, loop, variable):
+        """Trace code: the state values that this opcode's handler takes over from the one before."""
+        names, opcodes = self.state_needs(loop)
+        if not names:
+            return ""
+        reads = "".join(f'__read152({self.reg},"__var_{name}",{name});' for name in names)
+        return f"if __need152_{loop}[{variable}] then {reads}end;"
+
+    def state_needs(self, loop):
+        if not self.state_vars:
+            return (), ()
+        names, opcodes = set(), []
+        for opcode in range(min(dispatch_limit(self.loops[loop - 1]) + 2, 256)):
+            self.handler(loop, opcode)
+            rewrite = self.rewrites.get((loop, opcode))
+            if rewrite and rewrite.inputs:
+                names |= rewrite.inputs
+                opcodes.append(opcode)
+        return sorted(names), opcodes
+
+    def state_tables(self):
+        """One lookup table per loop, made once, so a step costs a single index."""
+        code = ""
+        for loop in range(1, len(self.loops) + 1):
+            names, opcodes = self.state_needs(loop)
+            if names:
+                code += f"local __need152_{loop}={{" + ",".join(f"[{o}]=true" for o in opcodes) + "};"
+        return code
 
     def track_captures(self, code):
         def annotate(match):

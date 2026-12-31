@@ -332,6 +332,11 @@ def lift(text):
     match = re.fullmatch(f"REG\\[({FIELD})\\+1\\]=({REG});REG\\[\\1\\]=\\2\\[({ATOM})\\]", plain)
     if match:
         return Sym("method", ("R" + match[1], "R" + match[1] + "+1"), (token(match[2]), token(match[3])))
+    # The same with both registers named by number, as a fused handler does.
+    match = re.fullmatch(f"REG\\[@__num(\\d+)\\]=({REG});REG\\[@__num(\\d+)\\]=\\2\\[({ATOM})\\]", plain)
+    if match and int(match[1]) == int(match[3]) + 1:
+        base = "@__num" + match[3]
+        return Sym("method", ("R" + base, "R" + base + "+1"), (token(match[2]), token(match[4])))
     match = re.fullmatch(f"REG\\[({FIELD})\\],REG\\[\\1\\+1\\]=({ATOM}),({ATOM})", plain)
     if match:
         return Sym("expr", ("R" + match[1], "R" + match[1] + "+1"), (token(match[2]), token(match[3])))
